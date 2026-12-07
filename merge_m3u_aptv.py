@@ -127,9 +127,11 @@ def merge(file_ysp, file_iptv, output_file):
         if item['url'] not in [x['url'] for x in ordered_groups[nt]]:
             ordered_groups[nt].append(item)
 
-    # 将央视频中匹配的频道追加到对应频道后（作为备选线路）
+    # 将央视频中匹配的频道追加到对应频道后（仅保留 cctv / cgtn 线路，剔除非 cctv/cgtn 的 192.168.5.55:8767 源）
     c1_remaining = OrderedDict()
     for item in c1:
+        if item['url'].startswith('http://192.168.5.55:8767/') and not item['url'].startswith(('http://192.168.5.55:8767/cctv', 'http://192.168.5.55:8767/cgtn')):
+            continue
         nt = normalize_title(item['title'])
         if nt in ordered_groups:
             if item['url'] not in [x['url'] for x in ordered_groups[nt]]:
