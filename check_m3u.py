@@ -92,6 +92,7 @@ class ChannelItem:
         self.group = group
         self.tvg_name = tvg_name
         self.is_valid = False
+        self.is_slow_dropped = False
         self.latency_ms = 99999
         self.error_msg = ""
         self.width = 0
@@ -317,7 +318,7 @@ def test_rtsp_stream(url: str, timeout: float = 2.5):
         return (False, str(e), 0)
 
 
-def test_http_stream(url: str, timeout: float = 3.0, check_segment: bool = False):
+def test_http_stream(url: str, timeout: float = 3.0, check_segment: bool = False, expect_m3u8: bool = False):
     """测试 HTTP/HTTPS 流 (HLS 播放列表或 Direct Video Stream)"""
     start_time = time.time()
     sanitized_url = safe_url(url)
@@ -340,26 +341,36 @@ def test_http_stream(url: str, timeout: float = 3.0, check_segment: bool = False
 
             # 判定是否为 HLS M3U8 播放列表
             if '#EXTM3U' in content_text:
+                media_lines = [l.strip() for l in content_text.splitlines() if l.strip() and not l.startswith('#')]
+                if not media_lines:
+                    return (False, "空的 M3U8 列表", 0)
+
                 if '#EXT-X-STREAM-INF' in content_text:
-                    # Master Playlist: 查找子流地址
-                    sub_urls = [l.strip() for l in content_text.splitlines() if l.strip() and not l.startswith('#')]
-                    if sub_urls and check_segment:
-                        sub_url = urljoin(sanitized_url, sub_urls[0])
-                        return test_http_stream(sub_url, timeout=timeout, check_segment=check_segment)
+                    # Master Playlist: 查找子流地址 (HLS 规范要求子流必须是 M3U8 播放列表)
+                    if check_segment:
+                        sub_url = urljoin(sanitized_url, media_lines[0])
+                        return test_http_stream(sub_url, timeout=timeout, check_segment=check_segment, expect_m3u8=True)
                 elif '#EXTINF' in content_text:
                     # Media Playlist: 可选深入测试首个切片连通性
                     if check_segment:
-                        segments = [l.strip() for l in content_text.splitlines() if l.strip() and not l.startswith('#')]
-                        if segments:
-                            seg_url = urljoin(sanitized_url, segments[0])
-                            seg_req = urllib.request.Request(seg_url, headers=DEFAULT_HEADERS, method='GET')
-                            with direct_opener.open(seg_req, timeout=timeout) as seg_resp:
-                                seg_chunk = seg_resp.read(2048)
-                                if not seg_chunk:
-                                    return (False, "切片下载失败", 0)
+                        seg_url = urljoin(sanitized_url, media_lines[0])
+                        seg_req = urllib.request.Request(seg_url, headers=DEFAULT_HEADERS, method='GET')
+                        with direct_opener.open(seg_req, timeout=timeout) as seg_resp:
+                            if seg_resp.status not in (200, 206):
+                                return (False, f"切片 HTTP {seg_resp.status}", 0)
+                            seg_chunk = seg_resp.read(4096)
+                            if not seg_chunk:
+                                return (False, "切片下载失败", 0)
+                            seg_ct = (seg_resp.headers.get('Content-Type') or '').lower()
+                            seg_text = seg_chunk.decode('utf-8', errors='ignore').lower()
+                            if 'text/html' in seg_ct and ('<html' in seg_text or '<!doctype' in seg_text):
+                                return (False, "切片返回网页内容", 0)
                 latency = int((time.time() - start_time) * 1000)
                 return (True, "OK", latency)
             
+            if expect_m3u8:
+                return (False, "子流非有效 M3U8 播放列表", 0)
+
             # 非 m3u8，直接媒体流 (TS/MP4/FLV 等)
             # 排除返回 200 但实际是 HTML 错误拦截页或提示页的情况
             content_type = (resp.headers.get('Content-Type') or '').lower()
@@ -382,7 +393,7 @@ def test_http_stream(url: str, timeout: float = 3.0, check_segment: bool = False
         return (False, str(e), 0)
 
 
-def check_channel(channel: ChannelItem, timeout: float = 3.0, check_segment: bool = False, probe_res: bool = False):
+def check_channel(channel: ChannelItem, timeout: float = 3.0, check_segment: bool = False, probe_res: bool = False, max_latency: int = None):
     """检测单个频道的本地直连可用性，并在需要时探测真实视频分辨率"""
     url = channel.url
     if url.startswith('rtp://') or url.startswith('udp://'):
@@ -395,16 +406,22 @@ def check_channel(channel: ChannelItem, timeout: float = 3.0, check_segment: boo
         proto = url.split('://')[0] if '://' in url else url
         ok, msg, latency = (False, f"未知协议({proto})", 0)
 
-    channel.is_valid = ok
-    channel.error_msg = msg
-    channel.latency_ms = latency if ok else 99999
+    if ok and max_latency is not None and latency > max_latency:
+        channel.is_valid = False
+        channel.is_slow_dropped = True
+        channel.error_msg = f"延迟过高({latency}ms > {max_latency}ms)"
+        channel.latency_ms = 99999
+    else:
+        channel.is_valid = ok
+        channel.is_slow_dropped = False
+        channel.error_msg = msg
+        channel.latency_ms = latency if ok else 99999
 
-    if ok and probe_res:
+    if channel.is_valid and probe_res:
         w, h, codec = probe_video_resolution(url, timeout=max(timeout, 5.0))
         channel.width = w
         channel.height = h
         channel.codec = codec
-
     return channel
 
 
@@ -641,8 +658,21 @@ def main():
     parser.add_argument("source", nargs="?", help="M3U 文件路径或远程 URL (留空则提示输入)")
     parser.add_argument("-o", "--output", help="筛选后的有效 M3U 保存路径 (默认: <输入源名>_playable.m3u)")
     parser.add_argument("-t", "--timeout", type=float, default=3.0, help="单频道超时时间 (秒，默认 3.0)")
+    parser.add_argument(
+        "--max-latency", "--max-ms",
+        type=int,
+        default=None,
+        dest="max_latency",
+        help="最大允许延迟 (毫秒，如 800)；超过该延迟即使直连可用也丢弃"
+    )
     parser.add_argument("-c", "--concurrency", type=int, default=30, help="并发测试线程数 (默认 30)")
     parser.add_argument("--check-segment", action="store_true", help="深入测试 TS 切片下载 (更严格，耗时稍长)")
+    parser.add_argument(
+        "--dedup", "--unique", "--keep-fastest",
+        action="store_true",
+        dest="dedup",
+        help="同名频道去重：同一频道存在多个可用源时，仅保留测速延迟最低（最快）的一个"
+    )
     parser.add_argument(
         "--sort", "--sort-by",
         nargs="?",
@@ -819,18 +849,20 @@ def main():
     mode_desc = '切片深测' if args.check_segment else '索引快测'
     if need_probe_res:
         mode_desc += ' + 分辨率探测'
-    print(f"⚡ 开始测试本地直连可用性 (并发: {args.concurrency}, 超时: {args.timeout}s, 模式: {mode_desc})...")
+    latency_tip = f", 延迟上限: {args.max_latency}ms" if args.max_latency is not None else ""
+    print(f"⚡ 开始测试本地直连可用性 (并发: {args.concurrency}, 超时: {args.timeout}s{latency_tip}, 模式: {mode_desc})...")
     print("-" * 68)
 
     valid_count = 0
     failed_count = 0
+    slow_dropped_count = 0
     checked_count = 0
     start_time = time.time()
 
     # 4. 多线程并发检测
     with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
         future_map = {
-            executor.submit(check_channel, ch, args.timeout, args.check_segment, need_probe_res): ch
+            executor.submit(check_channel, ch, args.timeout, args.check_segment, need_probe_res, args.max_latency): ch
             for ch in channels
         }
 
@@ -843,6 +875,8 @@ def main():
                 info = f"{ch.latency_ms}ms" + (f" · {res_tag}" if res_tag else "")
             else:
                 failed_count += 1
+                if ch.is_slow_dropped:
+                    slow_dropped_count += 1
                 info = f"{ch.error_msg}"
 
             percent = (checked_count / total_channels) * 100
@@ -857,6 +891,7 @@ def main():
 
     # 按原 M3U 文件中的先后顺序收集有效频道，避免并发完成顺序打乱原顺序
     valid_channels = [ch for ch in channels if ch.is_valid]
+    raw_valid_count = len(valid_channels)
 
     # 4.5 按最小分辨率高度过滤
     low_res_filtered_count = 0
@@ -865,6 +900,28 @@ def main():
         valid_channels = [ch for ch in valid_channels if ch.height >= args.min_height]
         low_res_filtered_count = before_cnt - len(valid_channels)
         print(f"🎞️ 分辨率筛选 (>= {args.min_height}P): 保留 {len(valid_channels)} 个，过滤低清/未知 {low_res_filtered_count} 个")
+
+    # 4.6 同名频道去重 (保留测速延迟最低的一个)
+    dedup_dropped_count = 0
+    if args.dedup and valid_channels:
+        fastest_by_name = {}
+        for idx, ch in enumerate(valid_channels):
+            key = ch.name.strip().lower()
+            if not key or key == "未知频道":
+                continue
+            if key not in fastest_by_name or ch.latency_ms < fastest_by_name[key][1].latency_ms:
+                fastest_by_name[key] = (idx, ch)
+
+        kept_indices = {idx for idx, _ in fastest_by_name.values()}
+        deduped_channels = []
+        for idx, ch in enumerate(valid_channels):
+            key = ch.name.strip().lower()
+            if not key or key == "未知频道" or idx in kept_indices:
+                deduped_channels.append(ch)
+            else:
+                dedup_dropped_count += 1
+        valid_channels = deduped_channels
+        print(f"🧹 同名去重: 已移除 {dedup_dropped_count} 个较慢的重复源，保留 {len(valid_channels)} 个最快频道")
 
     # 5. 排序处理 (如果指定了 --sort / --sort-by)
     if sort_mode_norm:
@@ -961,9 +1018,13 @@ def main():
     if excluded_channels_count > 0:
         print(f"  • 排除分组:   {excluded_channels_count} 个频道 (已直接跳过无需测试)")
     print(f"  • 实际测试:   {total_channels} 个频道")
-    print(f"  • 直连可用:   {len(valid_channels)} 个 (直连有效率: {len(valid_channels)/total_channels*100:.1f}%)")
+    print(f"  • 直连可用:   {raw_valid_count} 个 (直连有效率: {raw_valid_count/total_channels*100:.1f}%)")
+    if args.max_latency is not None:
+        print(f"  • 延迟过高:   {slow_dropped_count} 个 (已丢弃 > {args.max_latency}ms 的源)")
     if low_res_filtered_count > 0:
         print(f"  • 低清过滤:   {low_res_filtered_count} 个 (< {args.min_height}P)")
+    if args.dedup:
+        print(f"  • 同名去重:   移除 {dedup_dropped_count} 个较慢源，最终保留 {len(valid_channels)} 个")
     if need_probe_res and valid_channels:
         res_stats = {"4K": 0, "2K": 0, "1080P": 0, "720P": 0, "标清(<720P)": 0, "未知": 0}
         for ch in valid_channels:
@@ -976,7 +1037,7 @@ def main():
                 res_stats["未知"] += 1
         summary_parts = [f"{k}: {v}" for k, v in res_stats.items() if v > 0]
         print(f"  • 画质分布:   {' | '.join(summary_parts)}")
-    print(f"  • 失效/阻断: {failed_count} 个")
+    print(f"  • 失效/阻断: {failed_count - slow_dropped_count} 个")
     print(f"  • 耗时:       {total_duration:.2f} 秒 (平均 {(total_duration/total_channels):.3f}s/频道)")
     print(f"  • 输出文件:   {os.path.abspath(out_path)}")
     print("-" * 68)

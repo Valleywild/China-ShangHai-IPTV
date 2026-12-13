@@ -10,6 +10,7 @@ cn_1080p.m3u
 *.pyc
 Untitled-*.*
 *test*
+suxuangiptv*
 local*
 
 # 3. 忽略指定目录及其下所有内容

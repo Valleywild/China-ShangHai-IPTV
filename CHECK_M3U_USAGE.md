@@ -40,8 +40,10 @@ python3 check_m3u.py [source] [选项参数...]
 | `source` | - | 字符串 | 无 | **M3U 源地址**：可以是本地文件路径（如 `iptv.m3u`）或远程 HTTP/HTTPS 链接。若传入单直播流地址将自动进入单测模式；留空则进入交互式提示。 |
 | `-o` | `--output` | 路径 | `<源名称>_playable.m3u` | 筛选后的有效 M3U 输出保存路径。 |
 | `-t` | `--timeout` | 浮点数 | `3.0` | 单频道网络探测超时时间（秒）。 |
+| `--max-latency` | `--max-ms` | 整数 | 无 | **最大允许延迟（毫秒）**：例如 `--max-latency 800`，响应延迟超过该阈值的源即使直连可用也会被丢弃。 |
 | `-c` | `--concurrency` | 整数 | `30` | 多线程并发测试数（推荐 20~50）。 |
 | `--sort` | `--sort-by` | 字符串 | `None` *(若仅传 `--sort` 则默认为 `speed`)* | 输出列表的排序方式，详见下文**排序模式详解**。 |
+| `--dedup` | `--unique`<br>`--keep-fastest` | 标志 | 关 | **同名频道去重**：同一频道存在多个可用源时，自动删除较慢的源，仅保留测速延迟最低（最快）的一个。 |
 | `--probe-res` | `--resolution` | 标志 | 关 | **探测分辨率**：调用本机 `ffprobe` 无代理探测有效频道的真实视频分辨率与编码（需安装 `ffmpeg`）。 |
 | `--min-height` | - | 整数 | `0` | **最低画质过滤**：仅保留垂直分辨率 `>=` 指定像素的频道（如 `--min-height 720` 或 `1080`，会自动开启分辨率探测）。 |
 | `--tag-res` | - | 标志 | 关 | **附加画质标签**：在输出 M3U 的频道名末尾追加画质标签（如 `CCTV1 [1080P]`，会自动开启分辨率探测）。 |
@@ -88,6 +90,7 @@ python3 check_m3u.py "https://iptv.445569.xyz/live.m3u" \
   -i 央卫视 地方台 电影 体育直播 少儿直播 港澳台 \
   --sort group-name \
   -c 50 \
+  -t 2.5 \
   -o my_tv.m3u
 ```
 
@@ -101,9 +104,9 @@ python3 check_m3u.py "https://iptv.445569.xyz/live.m3u" \
 ```
 
 ### 场景四：本地内网 M3U 文件测试（如上海电信/联通源）
-测试本地保存的 M3U，按最低延迟排序：
+测试本地保存的 M3U，按最低延迟排序，并限制最大延迟 800ms 且同名频道只保留最快源：
 ```bash
-python3 check_m3u.py IPTV_Enhanced_change.m3u --sort speed -o valid_local.m3u
+python3 check_m3u.py IPTV_Enhanced_change.m3u --sort speed --max-latency 800 --dedup -o valid_local.m3u
 ```
 
 ### 场景五：单独诊断单个频道/流地址
@@ -136,6 +139,17 @@ python3 check_m3u.py "http://77.90.15.78/YC20161015.php?id=41"
    ffprobe -v error -show_format "http://77.90.15.78/YC20161015.php?id=41"
 --------------------------------------------------------------------
 ```
+
+**备选深度排查命令（`curl` / `ffprobe`）：**
+如果 `check_m3u.py -u` 显示 `.m3u8` 索引正常，但播放器仍提示无法播放（例如 `.m3u8` 内的 `.ts` 切片失效或解码异常），可使用以下工具进一步验证：
+```bash
+# 1. 使用 curl 查看 .m3u8 原始文本及内部切片链接（--noproxy '*' 强制直连，不走系统代理）
+curl --noproxy '*' -sL "http://8.138.7.223/tv/hxws.m3u8"
+
+# 2. 使用 ffprobe 真实拉取切片并探测音视频编码流（最接近播放器实际解码行为）
+http_proxy="" https_proxy="" ffprobe -v error -show_streams "http://8.138.7.223/tv/hxws.m3u8"
+```
+> **说明**：`check_m3u.py -u` 侧重验证**无代理直连连通性、302 跳转与响应速度**；`curl` 用于查看 `.m3u8` 返回的原始切片地址；`ffprobe` 则会实际下载视频切片并解封装，能直接暴露切片 404/403 或音视频解码失败等问题。
 
 ---
 
