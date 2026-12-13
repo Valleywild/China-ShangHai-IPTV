@@ -26,6 +26,8 @@ import urllib.error
 import http.client
 import locale
 import gzip
+import json
+import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -83,14 +85,98 @@ def safe_url(url: str) -> str:
 
 
 class ChannelItem:
-    def __init__(self, raw_lines, name, url, group=""):
+    def __init__(self, raw_lines, name, url, group="", tvg_name=""):
         self.raw_lines = raw_lines  # 原始标签行列表 (保留 #EXTINF, #EXTGRP 等)
         self.name = name
         self.url = url
         self.group = group
+        self.tvg_name = tvg_name
         self.is_valid = False
         self.latency_ms = 99999
         self.error_msg = ""
+        self.width = 0
+        self.height = 0
+        self.codec = ""
+
+
+def strip_extinf_attrs(tag_line: str, attrs_to_remove: list) -> str:
+    """从 #EXTINF 行逗号前的属性区移除指定属性字段，同时保持格式整洁"""
+    if not attrs_to_remove or not tag_line.startswith('#EXTINF:') or ',' not in tag_line:
+        return tag_line
+    prefix, ch_title = tag_line.split(',', 1)
+    for attr in attrs_to_remove:
+        pattern = r'\s+' + re.escape(attr) + r'\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s,]*)'
+        prefix = re.sub(pattern, '', prefix, flags=re.IGNORECASE)
+    prefix = re.sub(r'\s{2,}', ' ', prefix).rstrip()
+    return f"{prefix},{ch_title}"
+
+
+def format_res_label(width: int, height: int) -> str:
+    """根据分辨率高度返回简明画质标签"""
+    if height <= 0:
+        return ""
+    if height >= 2160 or width >= 3840:
+        return "4K"
+    if height >= 1440:
+        return "2K"
+    if height >= 1080:
+        return "1080P"
+    if height >= 720:
+        return "720P"
+    return f"{height}P"
+
+
+def _no_proxy_env() -> dict:
+    """构造严格无代理的子进程环境变量"""
+    env = os.environ.copy()
+    for proxy_var in ['http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']:
+        env.pop(proxy_var, None)
+    env['no_proxy'] = '*'
+    env['NO_PROXY'] = '*'
+    return env
+
+
+def probe_video_resolution(url: str, timeout: float = 5.0):
+    """使用本机 ffprobe 无代理探测视频流的真实分辨率和编码格式，返回 (width, height, codec)"""
+    if not shutil.which('ffprobe'):
+        return (0, 0, "")
+
+    target_url = safe_url(url) if url.startswith(('http://', 'https://')) else url
+    cmd = [
+        'ffprobe', '-v', 'error',
+        '-select_streams', 'v:0',
+        '-show_entries', 'stream=width,height,codec_name',
+        '-of', 'json',
+        '-probesize', '1000000',
+        '-analyzeduration', '2000000',
+    ]
+    if url.startswith(('http://', 'https://')):
+        cmd.extend([
+            '-user_agent', DEFAULT_HEADERS['User-Agent'],
+            '-rw_timeout', str(int(timeout * 1_000_000)),
+        ])
+    cmd.append(target_url)
+
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=_no_proxy_env(),
+            timeout=timeout + 2.5,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return (0, 0, "")
+        data = json.loads(res.stdout)
+        for stream in data.get('streams', []):
+            w = int(stream.get('width') or 0)
+            h = int(stream.get('height') or 0)
+            codec = str(stream.get('codec_name') or '')
+            if w > 0 and h > 0:
+                return (w, h, codec)
+    except Exception:
+        pass
+    return (0, 0, "")
 
 
 def parse_m3u(content: str):
@@ -102,6 +188,7 @@ def parse_m3u(content: str):
     current_tags = []
     current_name = "未知频道"
     current_group = ""
+    current_tvg_name = ""
     in_header = True
 
     for line in lines:
@@ -130,6 +217,13 @@ def parse_m3u(content: str):
                     )
                     if grp_match:
                         current_group = grp_match.group(1).strip()
+                    tvg_match = (
+                        re.search(r'tvg-name="([^"]*)"', stripped) or
+                        re.search(r"tvg-name='([^']*)'", stripped) or
+                        re.search(r'tvg-name=([^ ,"\n\r]+)', stripped)
+                    )
+                    if tvg_match:
+                        current_tvg_name = tvg_match.group(1).strip()
                 elif stripped.startswith('#EXTGRP:'):
                     current_group = stripped.split(':', 1)[1].strip()
         else:
@@ -139,12 +233,14 @@ def parse_m3u(content: str):
                 raw_lines=list(current_tags),
                 name=current_name,
                 url=url,
-                group=current_group
+                group=current_group,
+                tvg_name=current_tvg_name,
             )
             channels.append(item)
             current_tags = []
             current_name = "未知频道"
             current_group = ""
+            current_tvg_name = ""
 
     if not header_lines:
         header_lines.append('#EXTM3U')
@@ -286,8 +382,8 @@ def test_http_stream(url: str, timeout: float = 3.0, check_segment: bool = False
         return (False, str(e), 0)
 
 
-def check_channel(channel: ChannelItem, timeout: float = 3.0, check_segment: bool = False):
-    """检测单个频道的本地直连可用性"""
+def check_channel(channel: ChannelItem, timeout: float = 3.0, check_segment: bool = False, probe_res: bool = False):
+    """检测单个频道的本地直连可用性，并在需要时探测真实视频分辨率"""
     url = channel.url
     if url.startswith('rtp://') or url.startswith('udp://'):
         ok, msg, latency = test_udp_multicast(url, timeout=timeout)
@@ -302,6 +398,13 @@ def check_channel(channel: ChannelItem, timeout: float = 3.0, check_segment: boo
     channel.is_valid = ok
     channel.error_msg = msg
     channel.latency_ms = latency if ok else 99999
+
+    if ok and probe_res:
+        w, h, codec = probe_video_resolution(url, timeout=max(timeout, 5.0))
+        channel.width = w
+        channel.height = h
+        channel.codec = codec
+
     return channel
 
 
@@ -397,6 +500,11 @@ def diagnose_single_url(url: str, timeout: float = 5.0):
                 else:
                     stream_type = "HLS m3u8 播放列表"
                 print(f"  • 流媒体格式: {stream_type}")
+                w, h, codec = probe_video_resolution(url, timeout=max(timeout, 5.0))
+                if w > 0 and h > 0:
+                    label = format_res_label(w, h)
+                    codec_str = f" | 编码: {codec}" if codec else ""
+                    print(f"  • 视频规格:   {w}x{h} ({label}){codec_str}")
                 print(f"  • 最终判定:   ✅ 本地可无代理秒播 (Direct Playable)")
             elif 'text/html' in content_type.lower() and ('<html' in content_text.lower() or '<!doctype' in content_text.lower()):
                 print(f"  • 流媒体格式: ⚠️ 返回的是 HTML 网页内容 (可能为拦截页或失效页面)")
@@ -411,6 +519,11 @@ def diagnose_single_url(url: str, timeout: float = 5.0):
                 else:
                     video_type = f"二进制媒体流 (首字节: {chunk[:8].hex()})"
                 print(f"  • 流媒体格式: {video_type}")
+                w, h, codec = probe_video_resolution(url, timeout=max(timeout, 5.0))
+                if w > 0 and h > 0:
+                    label = format_res_label(w, h)
+                    codec_str = f" | 编码: {codec}" if codec else ""
+                    print(f"  • 视频规格:   {w}x{h} ({label}){codec_str}")
                 print(f"  • 最终判定:   ✅ 本地可无代理秒播 (Direct Playable)")
 
             print("-" * 68)
@@ -536,8 +649,35 @@ def main():
         const="speed",
         default=None,
         dest="sort_mode",
-        choices=["speed", "fast", "name", "group-name", "group_name", "group", "group-speed", "group_speed"],
-        help="输出排序方式: speed (默认, 最快优先), name (频道名自然序), group-name/group (按分组聚集且组内按名称), group-speed (按分组聚集且组内按速度)"
+        choices=[
+            "speed", "fast", "name", "tvg-name", "tvg_name",
+            "group-name", "group_name", "group", "group-tvg-name", "group_tvg_name",
+            "group-speed", "group_speed", "res", "resolution", "group-res", "group_res"
+        ],
+        help="输出排序方式: speed (默认, 最快优先), name (频道名自然序), tvg-name (按 tvg-name 自然序), group-name/group (按分组聚集且组内按名称), group-tvg-name (按分组聚集且组内按 tvg-name), group-speed (按分组聚集且组内按速度), res/resolution (按分辨率从高到低), group-res (按分组聚集且组内按分辨率)"
+    )
+    parser.add_argument(
+        "--probe-res", "--resolution",
+        action="store_true",
+        dest="probe_res",
+        help="使用 ffprobe 探测有效频道的真实视频分辨率与编码 (需本机安装 ffprobe)"
+    )
+    parser.add_argument(
+        "--min-height",
+        type=int,
+        default=0,
+        help="仅保留垂直分辨率 >= 指定像素的高清频道 (如: --min-height 720 或 1080，会自动开启分辨率探测)"
+    )
+    parser.add_argument(
+        "--tag-res",
+        action="store_true",
+        help="在输出 M3U 的频道名称后自动附加分辨率标签 (如: CCTV1 [1080P]，会自动开启分辨率探测)"
+    )
+    parser.add_argument(
+        "--remove-fields", "--strip-attrs",
+        nargs="+",
+        dest="remove_fields",
+        help="输出时从 #EXTINF 中移除指定的属性字段 (支持多个或逗号分隔，如: --remove-fields group-title response-time)"
     )
     
     # 分组过滤与查看选项
@@ -670,10 +810,19 @@ def main():
             base_name = os.path.splitext(os.path.basename(source))[0]
         out_path = f"{base_name}_playable.m3u"
 
-    print(f"⚡ 开始测试本地直连可用性 (并发: {args.concurrency}, 超时: {args.timeout}s, 模式: {'切片深测' if args.check_segment else '索引快测'})...")
+    sort_mode_norm = args.sort_mode.lower().replace('_', '-') if args.sort_mode else None
+    need_probe_res = args.probe_res or args.min_height > 0 or args.tag_res or sort_mode_norm in ('res', 'resolution', 'group-res')
+    if need_probe_res and not shutil.which('ffprobe'):
+        print("⚠️ 未检测到 ffprobe，将跳过分辨率探测（可先通过 brew install ffmpeg 安装）。")
+        need_probe_res = False
+
+    mode_desc = '切片深测' if args.check_segment else '索引快测'
+    if need_probe_res:
+        mode_desc += ' + 分辨率探测'
+    print(f"⚡ 开始测试本地直连可用性 (并发: {args.concurrency}, 超时: {args.timeout}s, 模式: {mode_desc})...")
     print("-" * 68)
 
-    valid_channels = []
+    valid_count = 0
     failed_count = 0
     checked_count = 0
     start_time = time.time()
@@ -681,7 +830,7 @@ def main():
     # 4. 多线程并发检测
     with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
         future_map = {
-            executor.submit(check_channel, ch, args.timeout, args.check_segment): ch
+            executor.submit(check_channel, ch, args.timeout, args.check_segment, need_probe_res): ch
             for ch in channels
         }
 
@@ -689,8 +838,9 @@ def main():
             ch = future.result()
             checked_count += 1
             if ch.is_valid:
-                valid_channels.append(ch)
-                info = f"{ch.latency_ms}ms"
+                valid_count += 1
+                res_tag = format_res_label(ch.width, ch.height)
+                info = f"{ch.latency_ms}ms" + (f" · {res_tag}" if res_tag else "")
             else:
                 failed_count += 1
                 info = f"{ch.error_msg}"
@@ -698,16 +848,27 @@ def main():
             percent = (checked_count / total_channels) * 100
             disp_name = (ch.name[:12] + '..') if len(ch.name) > 14 else ch.name
             sys.stdout.write(
-                f"\r\033[K[{checked_count}/{total_channels}] {percent:5.1f}% | 可用: {len(valid_channels)} | 失败: {failed_count} | 当前: {disp_name} ({info})"
+                f"\r\033[K[{checked_count}/{total_channels}] {percent:5.1f}% | 可用: {valid_count} | 失败: {failed_count} | 当前: {disp_name} ({info})"
             )
             sys.stdout.flush()
 
     sys.stdout.write("\n")
     total_duration = time.time() - start_time
 
+    # 按原 M3U 文件中的先后顺序收集有效频道，避免并发完成顺序打乱原顺序
+    valid_channels = [ch for ch in channels if ch.is_valid]
+
+    # 4.5 按最小分辨率高度过滤
+    low_res_filtered_count = 0
+    if args.min_height > 0 and need_probe_res:
+        before_cnt = len(valid_channels)
+        valid_channels = [ch for ch in valid_channels if ch.height >= args.min_height]
+        low_res_filtered_count = before_cnt - len(valid_channels)
+        print(f"🎞️ 分辨率筛选 (>= {args.min_height}P): 保留 {len(valid_channels)} 个，过滤低清/未知 {low_res_filtered_count} 个")
+
     # 5. 排序处理 (如果指定了 --sort / --sort-by)
-    if args.sort_mode:
-        mode = args.sort_mode.lower().replace('_', '-')
+    if sort_mode_norm:
+        mode = sort_mode_norm
         if mode in ('group-name', 'group'):
             # 保持分组在原源中的首次出现顺序，组内按名称自然序
             group_order = {}
@@ -730,20 +891,64 @@ def main():
                 key=lambda x: (group_order.get(x.group or "未分组", 9999), x.latency_ms)
             )
             print("🔀 排序规则: [按分组聚集排列，组内按测速延迟从快到慢]")
+        elif mode in ('res', 'resolution'):
+            valid_channels.sort(key=lambda x: (-x.height, -x.width, x.latency_ms))
+            print("🔀 排序规则: [全局按视频分辨率从高到低排列 (同分辨率按延迟)]")
+        elif mode == 'group-res':
+            group_order = {}
+            for ch in channels:
+                grp = ch.group or "未分组"
+                if grp not in group_order:
+                    group_order[grp] = len(group_order)
+            valid_channels.sort(
+                key=lambda x: (group_order.get(x.group or "未分组", 9999), -x.height, -x.width, x.latency_ms)
+            )
+            print("🔀 排序规则: [按分组聚集排列，组内按分辨率从高到低]")
         elif mode == 'name':
             valid_channels.sort(key=lambda x: natural_sort_key(x.name))
             print("🔀 排序规则: [全局按频道名自然序排列 (拼音/数字)]")
+        elif mode == 'tvg-name':
+            valid_channels.sort(key=lambda x: natural_sort_key(x.tvg_name or x.name))
+            print("🔀 排序规则: [全局按 tvg-name 自然序排列 (无 tvg-name 回退频道名)]")
+        elif mode == 'group-tvg-name':
+            group_order = {}
+            for ch in channels:
+                grp = ch.group or "未分组"
+                if grp not in group_order:
+                    group_order[grp] = len(group_order)
+            valid_channels.sort(
+                key=lambda x: (group_order.get(x.group or "未分组", 9999), natural_sort_key(x.tvg_name or x.name))
+            )
+            print("🔀 排序规则: [按分组聚集排列，组内按 tvg-name 自然序]")
         elif mode in ('speed', 'fast'):
             valid_channels.sort(key=lambda x: x.latency_ms)
             print("🔀 排序规则: [全局按测速延迟从快到慢排列 (最低延迟优先)]")
 
     # 6. 生成结果 M3U 文件
+    fields_to_remove = parse_patterns(args.remove_fields)
+    remove_group_tag = any(f.lower() == 'group-title' for f in fields_to_remove)
+    if fields_to_remove:
+        print(f"🧹 输出清洗: 已移除 #EXTINF 字段 [{', '.join(fields_to_remove)}]")
+
     out_lines = list(header_lines)
     for ch in valid_channels:
+        res_tag = format_res_label(ch.width, ch.height) if args.tag_res else ""
         if ch.raw_lines:
-            out_lines.extend(ch.raw_lines)
+            updated_lines = []
+            for tag_line in ch.raw_lines:
+                if remove_group_tag and tag_line.startswith('#EXTGRP:'):
+                    continue
+                if tag_line.startswith('#EXTINF:') and ',' in tag_line:
+                    if fields_to_remove:
+                        tag_line = strip_extinf_attrs(tag_line, fields_to_remove)
+                    if res_tag and f"[{res_tag}]" not in tag_line:
+                        prefix, ch_title = tag_line.split(',', 1)
+                        tag_line = f"{prefix},{ch_title.strip()} [{res_tag}]"
+                updated_lines.append(tag_line)
+            out_lines.extend(updated_lines)
         else:
-            out_lines.append(f"#EXTINF:-1,{ch.name}")
+            suffix = f" [{res_tag}]" if res_tag else ""
+            out_lines.append(f"#EXTINF:-1,{ch.name}{suffix}")
         out_lines.append(ch.url)
 
     with open(out_path, 'w', encoding='utf-8') as f:
@@ -757,6 +962,20 @@ def main():
         print(f"  • 排除分组:   {excluded_channels_count} 个频道 (已直接跳过无需测试)")
     print(f"  • 实际测试:   {total_channels} 个频道")
     print(f"  • 直连可用:   {len(valid_channels)} 个 (直连有效率: {len(valid_channels)/total_channels*100:.1f}%)")
+    if low_res_filtered_count > 0:
+        print(f"  • 低清过滤:   {low_res_filtered_count} 个 (< {args.min_height}P)")
+    if need_probe_res and valid_channels:
+        res_stats = {"4K": 0, "2K": 0, "1080P": 0, "720P": 0, "标清(<720P)": 0, "未知": 0}
+        for ch in valid_channels:
+            lbl = format_res_label(ch.width, ch.height)
+            if lbl in ("4K", "2K", "1080P", "720P"):
+                res_stats[lbl] += 1
+            elif ch.height > 0:
+                res_stats["标清(<720P)"] += 1
+            else:
+                res_stats["未知"] += 1
+        summary_parts = [f"{k}: {v}" for k, v in res_stats.items() if v > 0]
+        print(f"  • 画质分布:   {' | '.join(summary_parts)}")
     print(f"  • 失效/阻断: {failed_count} 个")
     print(f"  • 耗时:       {total_duration:.2f} 秒 (平均 {(total_duration/total_channels):.3f}s/频道)")
     print(f"  • 输出文件:   {os.path.abspath(out_path)}")
