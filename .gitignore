@@ -13,6 +13,7 @@ Untitled-*.*
 suxuangiptv*
 local*
 cn*
+*.bak*
 
 # 3. 忽略指定目录及其下所有内容
 backups/
